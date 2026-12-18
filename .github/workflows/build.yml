@@ -1,19 +1,15 @@
 name: Build Astra MineFrame
 
-# Runs on every push/PR, and can be triggered manually from the Actions tab.
-# If you're uploading the project as a zip instead of a git repo, see the
-# "unzip-source" job below, which unpacks an uploaded zip artifact first.
+# Fully self-contained: just commit the project's zip file (e.g.
+# astra_mineframe_1.21.4.zip) anywhere in the repo, push, and this workflow
+# will find it, extract it, locate the Gradle project inside (wherever
+# build.gradle ends up), build it, and upload the resulting jar.
 on:
   push:
     branches: [ "**" ]
   pull_request:
     branches: [ "**" ]
-  workflow_dispatch:
-    inputs:
-      source_zip:
-        description: "Optional: path (relative to repo root) to a zip of the project to unpack before building"
-        required: false
-        default: ""
+  workflow_dispatch: {}
 
 jobs:
   build:
@@ -23,11 +19,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unzip source archive (optional)
-        if: ${{ github.event.inputs.source_zip != '' }}
+      - name: Find and extract project zip(s)
+        id: extract
         run: |
-          echo "Unzipping ${{ github.event.inputs.source_zip }}"
-          unzip -o "${{ github.event.inputs.source_zip }}" -d .
+          set -e
+          echo "Searching the repo for .zip archives..."
+          mapfile -t ZIPS < <(find . -maxdepth 4 -iname "*.zip" -not -path "*/.git/*")
+
+          if [ ${#ZIPS[@]} -eq 0 ]; then
+            echo "No .zip found in the repo; assuming the project is already unpacked at repo root."
+          else
+            echo "Found ${#ZIPS[@]} zip file(s):"
+            printf '%s\n' "${ZIPS[@]}"
+            mkdir -p extracted
+            for z in "${ZIPS[@]}"; do
+              echo "Extracting: $z"
+              unzip -o -q "$z" -d extracted
+            done
+          fi
+
+      - name: Locate the Gradle project (build.gradle / settings.gradle)
+        id: find_project
+        run: |
+          set -e
+          echo "Searching for build.gradle ..."
+          CANDIDATE=$(find extracted . -maxdepth 6 -iname "build.gradle" -not -path "*/.git/*" 2>/dev/null | head -n 1)
+
+          if [ -z "$CANDIDATE" ]; then
+            echo "::error::Could not find a build.gradle anywhere in the repo or extracted zip(s)."
+            find . -maxdepth 5 -not -path "*/.git/*" -ls || true
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$CANDIDATE")
+          echo "Found project at: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
@@ -35,34 +61,28 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
-      # NOTE: this project does not ship a Gradle wrapper (gradlew /
-      # gradle-wrapper.jar), since generating one requires running a real
-      # Gradle install, which wasn't available when this project was
-      # scaffolded. setup-gradle below provides a `gradle` command directly,
-      # so no wrapper is needed. If you later run `gradle wrapper` locally
-      # and commit the wrapper files, you can switch this back to `./gradlew`.
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10'
 
       - name: Build with Gradle
+        working-directory: ${{ steps.find_project.outputs.project_dir }}
         run: gradle build --stacktrace
 
       - name: Find built jar(s)
         id: find_jar
         run: |
-          echo "Searching for built jars under build/libs ..."
-          mkdir -p build/libs
-          FOUND=$(find . -path "*/build/libs/*.jar" -not -name "*-sources.jar" -not -name "*-dev.jar")
+          set -e
+          echo "Searching for built jars under ${{ steps.find_project.outputs.project_dir }} ..."
+          FOUND=$(find "${{ steps.find_project.outputs.project_dir }}" -path "*/build/libs/*.jar" -not -name "*-sources.jar" -not -name "*-dev.jar")
           if [ -z "$FOUND" ]; then
-            echo "No built jar found!"
-            find . -path "*/build/libs/*" -ls || true
+            echo "::error::No built jar found!"
+            find "${{ steps.find_project.outputs.project_dir }}" -path "*/build/libs/*" -ls || true
             exit 1
           fi
           echo "Found jar(s):"
           echo "$FOUND"
-          # Expose the first match to later steps/outputs
           FIRST=$(echo "$FOUND" | head -n 1)
           echo "jar_path=$FIRST" >> "$GITHUB_OUTPUT"
 
@@ -71,13 +91,14 @@ jobs:
         with:
           name: astra-mineframe-jar
           path: |
-            **/build/libs/*.jar
-            !**/build/libs/*-sources.jar
+            ${{ steps.find_project.outputs.project_dir }}/build/libs/*.jar
+            !${{ steps.find_project.outputs.project_dir }}/build/libs/*-sources.jar
           if-no-files-found: error
           retention-days: 14
 
       - name: Summary
         run: |
           echo "### Astra MineFrame build" >> "$GITHUB_STEP_SUMMARY"
+          echo "Project dir: \`${{ steps.find_project.outputs.project_dir }}\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Built jar: \`${{ steps.find_jar.outputs.jar_path }}\`" >> "$GITHUB_STEP_SUMMARY"
           
